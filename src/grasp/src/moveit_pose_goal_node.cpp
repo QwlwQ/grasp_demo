@@ -8,6 +8,8 @@
 #include <atomic>
 #include <chrono>
 
+#include "std_msgs/msg/float64.hpp"
+
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "demo_msgs/msg/pose_goal.hpp"
@@ -54,6 +56,10 @@ public:
 
         has_new_goal_ = false;
         running_ = true;
+
+        // 使用 TRANSIENT_LOCAL durability 确保 late-joiner subscriber 也能收到最后一条指令
+        gripper_pub_ = this->create_publisher<std_msgs::msg::Float64>(
+            "gripper_cmd", rclcpp::QoS(10).transient_local());
 
         // 启动规划执行线程(避免阻塞 executor)
         planning_thread_ = std::thread(&MoveitPoseGoalNode::planningLoop, this);
@@ -103,6 +109,8 @@ public:
             move_group_->getPlanningFrame().c_str(),
             move_group_->getEndEffectorLink().c_str(),
             move_group_->getPoseReferenceFrame().c_str());
+
+        publishGripper(0.0);
     }
 
 private:
@@ -128,6 +136,14 @@ private:
             target_goal_.pose.pose.orientation.x, target_goal_.pose.pose.orientation.y,
             target_goal_.pose.pose.orientation.z, target_goal_.pose.pose.orientation.w,
             target_goal_.waypoints.size());
+    }
+
+    void publishGripper(double value)  // 0.0=全开, 1.0=全闭
+    {
+        auto msg = std_msgs::msg::Float64();
+        msg.data = std::max(0.0, std::min(1.0, value));
+        gripper_pub_->publish(msg);
+        RCLCPP_INFO(this->get_logger(), "发布夹爪指令: %.2f", msg.data);
     }
 
     // 规划执行循环:从队列取出最新目标并执行
@@ -324,54 +340,54 @@ private:
         {
             RCLCPP_INFO(this->get_logger(), "目标位姿执行完成 ✓");
 
-            // ========== 新增：非 home 目标，延迟后自动回 home ==========
-            if (!target_is_home)
-            {
-                const double return_delay_sec = 2.0;  // ← 指定等待时间（秒），按需修改
-                RCLCPP_INFO(this->get_logger(), "等待 %.1f 秒后自动返回 home...", return_delay_sec);
-                rclcpp::sleep_for(std::chrono::seconds(static_cast<int>(return_delay_sec)));
+            // // ========== 新增：非 home 目标，延迟后自动回 home ==========
+            // if (!target_is_home)
+            // {
+            //     const double return_delay_sec = 2.0;  // ← 指定等待时间（秒），按需修改
+            //     RCLCPP_INFO(this->get_logger(), "等待 %.1f 秒后自动返回 home...", return_delay_sec);
+            //     rclcpp::sleep_for(std::chrono::seconds(static_cast<int>(return_delay_sec)));
 
-                // 构造 home pose（与你代码中的定义保持一致）
-                geometry_msgs::msg::PoseStamped home_pose;
-                home_pose.header.frame_id = pose_stamped.header.frame_id;
-                home_pose.header.stamp = this->now();
-                home_pose.pose.position.x = 0.048;
-                home_pose.pose.position.y = 0.0;
-                home_pose.pose.position.z = 0.250;
-                home_pose.pose.orientation.x = 0.0;
-                home_pose.pose.orientation.y = 0.707;
-                home_pose.pose.orientation.z = 0.0;
-                home_pose.pose.orientation.w = 0.707;
+            //     // 构造 home pose（与你代码中的定义保持一致）
+            //     geometry_msgs::msg::PoseStamped home_pose;
+            //     home_pose.header.frame_id = pose_stamped.header.frame_id;
+            //     home_pose.header.stamp = this->now();
+            //     home_pose.pose.position.x = 0.048;
+            //     home_pose.pose.position.y = 0.0;
+            //     home_pose.pose.position.z = 0.250;
+            //     home_pose.pose.orientation.x = 0.0;
+            //     home_pose.pose.orientation.y = 0.707;
+            //     home_pose.pose.orientation.z = 0.0;
+            //     home_pose.pose.orientation.w = 0.707;
 
-                move_group_->setStartStateToCurrentState();
-                move_group_->setPoseTarget(home_pose);
-                move_group_->clearPathConstraints();
-                move_group_->setGoalOrientationTolerance(0.01);  // 恢复默认姿态容差
+            //     move_group_->setStartStateToCurrentState();
+            //     move_group_->setPoseTarget(home_pose);
+            //     move_group_->clearPathConstraints();
+            //     move_group_->setGoalOrientationTolerance(0.01);  // 恢复默认姿态容差
 
-                moveit::planning_interface::MoveGroupInterface::Plan home_plan;
-                auto home_plan_result = move_group_->plan(home_plan);
+            //     moveit::planning_interface::MoveGroupInterface::Plan home_plan;
+            //     auto home_plan_result = move_group_->plan(home_plan);
 
-                if (home_plan_result == moveit::core::MoveItErrorCode::SUCCESS)
-                {
-                    RCLCPP_INFO(this->get_logger(), "Home 位姿规划成功，轨迹点数: %zu，开始执行...",
-                        home_plan.trajectory_.joint_trajectory.points.size());
-                    auto home_exec_result = move_group_->execute(home_plan);
-                    if (home_exec_result == moveit::core::MoveItErrorCode::SUCCESS)
-                    {
-                        RCLCPP_INFO(this->get_logger(), "已自动返回 home 位姿 ✓");
-                    }
-                    else
-                    {
-                        RCLCPP_ERROR(this->get_logger(), "返回 home 执行失败 (错误码: %d)",
-                            static_cast<int>(home_exec_result.val));
-                    }
-                }
-                else
-                {
-                    RCLCPP_ERROR(this->get_logger(), "Home 位姿规划失败，无法自动返回");
-                }
-            }
-            // ============================================================
+            //     if (home_plan_result == moveit::core::MoveItErrorCode::SUCCESS)
+            //     {
+            //         RCLCPP_INFO(this->get_logger(), "Home 位姿规划成功，轨迹点数: %zu，开始执行...",
+            //             home_plan.trajectory_.joint_trajectory.points.size());
+            //         auto home_exec_result = move_group_->execute(home_plan);
+            //         if (home_exec_result == moveit::core::MoveItErrorCode::SUCCESS)
+            //         {
+            //             RCLCPP_INFO(this->get_logger(), "已自动返回 home 位姿 ✓");
+            //         }
+            //         else
+            //         {
+            //             RCLCPP_ERROR(this->get_logger(), "返回 home 执行失败 (错误码: %d)",
+            //                 static_cast<int>(home_exec_result.val));
+            //         }
+            //     }
+            //     else
+            //     {
+            //         RCLCPP_ERROR(this->get_logger(), "Home 位姿规划失败，无法自动返回");
+            //     }
+            // }
+            // // ============================================================
         }
         else
         {
@@ -398,6 +414,7 @@ private:
     rclcpp::Subscription<demo_msgs::msg::PoseGoal>::SharedPtr pose_sub_;
     std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;
 
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr gripper_pub_;
     // 规划线程同步
     std::thread planning_thread_;
     std::mutex mutex_;

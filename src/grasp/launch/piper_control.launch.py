@@ -14,7 +14,7 @@ def generate_launch_description():
     auto_enable_arg = DeclareLaunchArgument(
         'auto_enable', default_value='true', description='Automatically enable Piper')
     gripper_exist_arg = DeclareLaunchArgument(
-        'gripper_exist', default_value='false', description='Whether Piper has a gripper')
+        'gripper_exist', default_value='true', description='Whether Piper has a gripper')
     gripper_val_mutiple_arg = DeclareLaunchArgument(
         'gripper_val_mutiple', default_value='2', description='Piper gripper value multiple')
     log_level_arg = DeclareLaunchArgument(
@@ -90,7 +90,7 @@ def generate_launch_description():
     )
 
     # 启动 piper_no_gripper_moveit 的 move_group + rviz(demo.launch.py)
-    piper_moveit_share = get_package_share_directory('piper_no_gripper_moveit')
+    piper_moveit_share = get_package_share_directory('piper_with_gripper_moveit')
     moveit_demo_launch = os.path.join(
         piper_moveit_share, 'launch', 'demo.launch.py')
     moveit_launch = IncludeLaunchDescription(

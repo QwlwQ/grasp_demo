@@ -4,7 +4,7 @@
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float64
 import time
 import threading
 import argparse
@@ -76,6 +76,8 @@ class PiperRosNode(Node):
         self.create_subscription(PosCmd, 'pos_cmd', self.pos_callback, 1)
         self.create_subscription(JointState, 'joint_ctrl_single', self.joint_callback, 1)
         self.create_subscription(Bool, 'enable_flag', self.enable_callback, 1)
+        # 独立夹爪控制话题：value 0.0(全开) ~ 1.0(全闭)，不干扰手臂位姿
+        self.create_subscription(Float64, 'gripper_cmd', self.gripper_cmd_callback, 1)
 
         self.publisher_thread = threading.Thread(target=self.publish_thread)
         self.publisher_thread.start()
@@ -106,7 +108,9 @@ class PiperRosNode(Node):
                         self.piper.GetArmLowSpdInfoMsgs().motor_6.foc_status.driver_enable_status
                     self.get_logger().info(f"Enable status:{enable_flag}")
                     self.piper.EnableArm(7)
-                    self.piper.GripperCtrl(0, 1000, 0x01, 0)
+                    if self.gripper_exist:
+                        self.piper.GripperCtrl(0, 1000, 0x02, 0)   # 停止/初始化夹爪
+                        self.piper.GripperCtrl(0, 1000, 0x03, 0)   # 使能+清除错误
                     if(enable_flag):
                         self.__enable_flag = True
                     self.get_logger().info("--------------------")
@@ -343,9 +347,9 @@ class PiperRosNode(Node):
                     else:
                         # self.get_logger().warning("Gripper effort is NaN, using default value.")
                         gripper_effort = 1000  # 设置默认值
-                    self.piper.GripperCtrl(abs(joint_6), gripper_effort, 0x01, 0)
-                else:
-                    self.piper.GripperCtrl(abs(joint_6), 1000, 0x01, 0)
+                    # self.piper.GripperCtrl(abs(joint_6), gripper_effort, 0x01, 0)
+                # else:
+                #     self.piper.GripperCtrl(abs(joint_6), 1000, 0x01, 0)
 
 
     def enable_callback(self, enable_flag: Bool):
@@ -367,6 +371,25 @@ class PiperRosNode(Node):
             self.piper.DisableArm(7)
             if self.gripper_exist:
                 self.piper.GripperCtrl(0, 1000, 0x02, 0)
+
+    def gripper_cmd_callback(self, msg: Float64):
+        """独立夹爪控制回调 —— 不影响关节/末端位姿。
+
+        msg.data: 0.0 = 全开, 1.0 = 全闭
+        """
+        if not self.gripper_exist:
+            self.get_logger().warn(
+                "未启用夹爪 (gripper_exist=false)，忽略 /gripper_cmd"
+            )
+            return
+
+        value = float(msg.data)
+        value = max(0.0, min(1.0, value))
+        angle = int(value * 80000)          # 0(张开) ~ 80000(闭合)
+        self.get_logger().warn(
+            f"[夹爪收到] value={value:.2f} (0=全开 1=全闭) | angle={angle} | 即将调用 GripperCtrl..."
+        )
+        self.piper.GripperCtrl(angle, 1000, 0x03, 0)  # 0x03=使能+清除错误
 
     def handle_enable_service(self, req, resp):
         """Handle enable service for the robotic arm"""
