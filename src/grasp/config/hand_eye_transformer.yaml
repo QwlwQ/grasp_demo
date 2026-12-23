@@ -1,0 +1,28 @@
+rotation:
+  -
+    - 0.0014363628866633782
+    - 0.9999989684302969
+    - 0
+  -
+    - -0.9999989684302969
+    - 0.0014363628866633782
+    - -0
+  -
+    - -0
+    - 0
+    - 1
+translation:
+  - -0.050001288931165075
+  - 0.029059072304238582
+  - 0.030047357525254981
+metadata:
+  transform: camera_to_gripper
+  method: PARK
+  sample_count: 18
+  board_columns: 11
+  board_rows: 8
+  square_size_m: 0.029999999999999999
+  diagnostic_adjustment:
+    kind: optical_z_aligned_to_flange_z
+    status: experimental_pending_physical_verification
+    original_backup: /home/cjailab/grasp_demo/src/grasp/config/hand_eye_transformer.before_z_alignment_2026-12-11_19-20-07.yaml

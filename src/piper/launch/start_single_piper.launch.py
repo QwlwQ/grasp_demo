@@ -42,6 +42,18 @@ def generate_launch_description():
         description='gripper'
     )
 
+    joint_command_rate_arg = DeclareLaunchArgument(
+        'joint_command_rate',
+        default_value='50.0',
+        description='Maximum Piper joint command forwarding rate in Hz.'
+    )
+
+    motion_speed_percent_arg = DeclareLaunchArgument(
+        'motion_speed_percent',
+        default_value='20',
+        description='Piper motion speed limit in percent.'
+    )
+
     # Define the node
     piper_node = Node(
         package='piper',
@@ -54,6 +66,8 @@ def generate_launch_description():
             'auto_enable': LaunchConfiguration('auto_enable'),
             'gripper_val_mutiple': LaunchConfiguration('gripper_val_mutiple'),
             'gripper_exist': LaunchConfiguration('gripper_exist'),
+            'joint_command_rate': LaunchConfiguration('joint_command_rate'),
+            'motion_speed_percent': LaunchConfiguration('motion_speed_percent'),
         }],
         remappings=[
             ('joint_ctrl_single', '/joint_states'),
@@ -68,5 +82,7 @@ def generate_launch_description():
         auto_enable_arg,
         gripper_exist_arg,
         gripper_val_mutiple_arg,
+        joint_command_rate_arg,
+        motion_speed_percent_arg,
         piper_node
     ])

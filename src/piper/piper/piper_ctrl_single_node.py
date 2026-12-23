@@ -28,17 +28,30 @@ class PiperRosNode(Node):
         self.declare_parameter('auto_enable', False)
         self.declare_parameter('gripper_exist', True)
         self.declare_parameter('gripper_val_mutiple', 1)
+        self.declare_parameter('joint_command_rate', 50.0)
+        self.declare_parameter('motion_speed_percent', 20)
 
         self.can_port = self.get_parameter('can_port').get_parameter_value().string_value
         self.auto_enable = self.get_parameter('auto_enable').get_parameter_value().bool_value
         self.gripper_exist = self.get_parameter('gripper_exist').get_parameter_value().bool_value
         self.gripper_val_mutiple = self.get_parameter('gripper_val_mutiple').get_parameter_value().integer_value
         self.gripper_val_mutiple = max(0, min(self.gripper_val_mutiple, 10))
+        self.joint_command_rate = max(
+            1.0,
+            self.get_parameter('joint_command_rate').get_parameter_value().double_value)
+        self.last_joint_command_time = 0.0
+        self.motion_speed_percent = max(
+            1,
+            min(
+                self.get_parameter('motion_speed_percent').get_parameter_value().integer_value,
+                100))
 
         self.get_logger().info(f"can_port is {self.can_port}")
         self.get_logger().info(f"auto_enable is {self.auto_enable}")
         self.get_logger().info(f"gripper_exist is {self.gripper_exist}")
         self.get_logger().info(f"gripper_val_mutiple is {self.gripper_val_mutiple}")
+        self.get_logger().info(f"joint_command_rate is {self.joint_command_rate} Hz")
+        self.get_logger().info(f"motion_speed_percent is {self.motion_speed_percent}")
         # Publishers
         self.joint_pub = self.create_publisher(JointState, 'joint_states_single', 1)
         self.joint_feedback_pub = self.create_publisher(JointState, 'joint_states_feedback', 1)
@@ -79,7 +92,7 @@ class PiperRosNode(Node):
         # 独立夹爪控制话题：value 0.0(全开) ~ 1.0(全闭)，不干扰手臂位姿
         self.create_subscription(Float64, 'gripper_cmd', self.gripper_cmd_callback, 1)
 
-        self.publisher_thread = threading.Thread(target=self.publish_thread)
+        self.publisher_thread = threading.Thread(target=self.publish_thread, daemon=True)
         self.publisher_thread.start()
 
     def GetEnableFlag(self):
@@ -170,16 +183,18 @@ class PiperRosNode(Node):
     def PublishArmJointAndGripper(self):
         # Assign timestamp
         # self.joint_states.header.stamp = self.get_clock().now().to_msg()
-        new_time = max(self.piper.GetArmJointMsgs().time_stamp, self.piper.GetArmHighSpdInfoMsgs().time_stamp)
+        joint_sample = self.piper.GetArmJointMsgs()
+        joint_stamp = joint_sample.time_stamp
+        new_time = max(joint_stamp, self.piper.GetArmHighSpdInfoMsgs().time_stamp)
         self.joint_states.header.stamp = self.float_to_ros_time(new_time)
         # Here, you can set the joint positions to any value you want
         # The raw data obtained is in degrees multiplied by 1000. To convert to radians, divide by 1000, multiply by π/180, and limit to 5 decimal places
-        joint_0: float = (self.piper.GetArmJointMsgs().joint_state.joint_1 / 1000) * 0.017444
-        joint_1: float = (self.piper.GetArmJointMsgs().joint_state.joint_2 / 1000) * 0.017444
-        joint_2: float = (self.piper.GetArmJointMsgs().joint_state.joint_3 / 1000) * 0.017444
-        joint_3: float = (self.piper.GetArmJointMsgs().joint_state.joint_4 / 1000) * 0.017444
-        joint_4: float = (self.piper.GetArmJointMsgs().joint_state.joint_5 / 1000) * 0.017444
-        joint_5: float = (self.piper.GetArmJointMsgs().joint_state.joint_6 / 1000) * 0.017444
+        joint_0: float = (joint_sample.joint_state.joint_1 / 1000) * 0.017444
+        joint_1: float = (joint_sample.joint_state.joint_2 / 1000) * 0.017444
+        joint_2: float = (joint_sample.joint_state.joint_3 / 1000) * 0.017444
+        joint_3: float = (joint_sample.joint_state.joint_4 / 1000) * 0.017444
+        joint_4: float = (joint_sample.joint_state.joint_5 / 1000) * 0.017444
+        joint_5: float = (joint_sample.joint_state.joint_6 / 1000) * 0.017444
         joint_6: float = self.piper.GetArmGripperMsgs().gripper_state.grippers_angle / 1000000
         vel_0: float = self.piper.GetArmHighSpdInfoMsgs().motor_1.motor_speed / 1000
         vel_1: float = self.piper.GetArmHighSpdInfoMsgs().motor_2.motor_speed / 1000
@@ -201,7 +216,7 @@ class PiperRosNode(Node):
         self.joint_states_feedback.position = [joint_0,joint_1, joint_2, joint_3, joint_4, joint_5,joint_6]
         self.joint_states_feedback.velocity = [vel_0, vel_1, vel_2, vel_3, vel_4, vel_5]
         self.joint_states_feedback.effort = [effort_0, effort_1, effort_2, effort_3, effort_4, effort_5, effort_6]
-        self.joint_states_feedback.header.stamp = self.joint_states.header.stamp
+        self.joint_states_feedback.header.stamp = self.float_to_ros_time(joint_stamp)
         # 发布所有消息
         if any(abs(pos) > 3.5 for pos in self.joint_states_feedback.position):
             self.get_logger().warn("Joint state abnormal: value exceeds ±3.5 rad")
@@ -292,6 +307,15 @@ class PiperRosNode(Node):
         Args:
             joint_data (): The joint data
         """
+        if not self.GetEnableFlag():
+            return
+
+        now = time.monotonic()
+        command_period = 1.0 / self.joint_command_rate
+        if now - self.last_joint_command_time < command_period:
+            return
+        self.last_joint_command_time = now
+
         factor = 57324.840764  # 1000*180/3.14
         # self.get_logger().info(f"Received Joint States:")
 
@@ -301,7 +325,7 @@ class PiperRosNode(Node):
 
         # 遍历joint_data.name来映射位置
         for idx, joint_name in enumerate(joint_data.name):
-            self.get_logger().info(f"{joint_name}: {joint_data.position[idx]}")
+            self.get_logger().debug(f"{joint_name}: {joint_data.position[idx]}")
             joint_positions[joint_name] = round(joint_data.position[idx] * factor)
         
         # 获取第7个关节的位置
@@ -310,22 +334,9 @@ class PiperRosNode(Node):
             joint_6 = round(joint_data.position[6] * 1000 * 1000)
             joint_6 = joint_6 * self.gripper_val_mutiple
 
-        # 控制电机速度
+        # 使用固定安全速度上限；轨迹的平滑性仍由 MoveIt 插值点保证。
         if self.GetEnableFlag():
-            if joint_data.velocity != []:
-                all_zeros = all(v == 0 for v in joint_data.velocity)
-            else:
-                all_zeros = True
-            if not all_zeros:
-                lens = len(joint_data.velocity)
-                if lens == 7:
-                    vel_all = clip(round(joint_data.velocity[6]), 1, 100)
-                    self.get_logger().info(f"vel_all: {vel_all}")
-                    self.piper.MotionCtrl_2(0x01, 0x01, vel_all)
-                else:
-                    self.piper.MotionCtrl_2(0x01, 0x01, 100)
-            else:
-                self.piper.MotionCtrl_2(0x01, 0x01, 100)
+            self.piper.MotionCtrl_2(0x01, 0x01, self.motion_speed_percent)
 
             # 使用关节名称来动态控制关节
             self.piper.JointCtrl(
@@ -453,5 +464,9 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        piper_single_node.destroy_node()
-        rclpy.shutdown()
+        try:
+            piper_single_node.destroy_node()
+        except (KeyboardInterrupt, RuntimeError):
+            pass
+        if rclpy.ok():
+            rclpy.shutdown()

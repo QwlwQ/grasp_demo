@@ -1,0 +1,35 @@
+camera_target_transform_node:
+  ros__parameters:
+    movement_topic: /vision_srv/movement_info
+    end_pose_topic: /end_pose
+    end_pose_stamped_topic: /end_pose_stamped
+    target_pose_topic: /target_pose
+    computed_pose_topic: /grasp/computed_flange_pose
+    status_topic: /grasp/camera_target_status
+    base_frame: base_link
+
+    # This file is rewritten by the hand-eye calibration node after a successful save.
+    hand_eye_file: /home/cjailab/grasp_demo/src/grasp/config/hand_eye_transformer.yaml
+    reload_hand_eye_for_each_target: true
+
+    # 0=click, 1=slide, 2=rotate; use -1 to accept every operation type.
+    accepted_op_type: 0
+    planner_mode: 0
+
+    # The node publishes /grasp/computed_flange_pose and submits valid targets
+    # automatically when auto_execute=true.
+    auto_execute: true
+
+    # flange/link6 -> actual tool tip, expressed in the flange coordinate frame.
+    # Piper touch-tool offset: 26.5 mm along flange +Z.
+    # tool_type=0 selects touch; tool_type=1 selects gripper.
+    touch_tool_offset_xyz: [0.0, 0.0, 0.062]
+    touch_tool_offset_rpy: [0.0, 0.0, 0.0]
+    gripper_tool_offset_xyz: [0.0, 0.0, 0.0]
+    gripper_tool_offset_rpy: [0.0, 0.0, 0.0]
+
+    max_end_pose_age_s: 1.0
+    max_target_age_s: 10.0
+    min_camera_target_distance_m: 0.03
+    max_camera_target_distance_m: 2.0
+    max_flange_step_m: 0.40

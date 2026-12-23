@@ -1,7 +1,13 @@
 // moveit_pose_goal_node.cpp
 // 接收目标位姿(PoseStamped)后,调用 piper_no_gripper_moveit 的 move_group
 // 进行 plan & execute 的节点
+#include <algorithm>
+#include <limits>
+#include "sensor_msgs/msg/joint_state.hpp"
+#include <cmath>
+#include <stdexcept>
 #include <memory>
+#include "touch_click.hpp"
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -9,6 +15,8 @@
 #include <chrono>
 
 #include "std_msgs/msg/float64.hpp"
+#include "std_msgs/msg/int32.hpp"
+#include "std_srvs/srv/trigger.hpp"
 
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -37,6 +45,8 @@ public:
         this->declare_parameter<double>("max_acceleration_scaling_factor", 1.0);
         // 直线运动的最大笛卡尔速度(目标点之间使用 Pilz LIN 时生效)
         this->declare_parameter<double>("cartesian_speed", 0.1);
+        this->declare_parameter<bool>("auto_return_to_start", true);
+        this->declare_parameter<double>("return_delay_s", 1.0);
 
         planning_group_ = this->get_parameter("planning_group").as_string();
         end_effector_link_ = this->get_parameter("end_effector_link").as_string();
@@ -48,18 +58,45 @@ public:
         max_velocity_scaling_factor_ = this->get_parameter("max_velocity_scaling_factor").as_double();
         max_acceleration_scaling_factor_ = this->get_parameter("max_acceleration_scaling_factor").as_double();
         cartesian_speed_ = this->get_parameter("cartesian_speed").as_double();
+        const double pilz_max_trans_vel = declare_parameter<double>("pilz_max_trans_vel", 1.0);
+        if (!std::isfinite(cartesian_speed_) || cartesian_speed_ <= 0.0 ||
+            !std::isfinite(pilz_max_trans_vel) || pilz_max_trans_vel <= 0.0) {
+            throw std::invalid_argument("cartesian_speed and pilz_max_trans_vel must be positive and finite");
+        }
+        // Apply the travel velocity factor to the requested Cartesian speed for LIN.
+        touch_velocity_scaling_ = max_velocity_scaling_factor_ *
+            std::min(1.0, cartesian_speed_ / pilz_max_trans_vel);
+        if (!(touch_velocity_scaling_ > 0.0 && touch_velocity_scaling_ <= 1.0)) {
+            throw std::invalid_argument("invalid touch velocity scaling factor");
+        }
+        auto_return_to_start_ = this->get_parameter("auto_return_to_start").as_bool();
+        return_delay_s_ = this->get_parameter("return_delay_s").as_double();
 
         // 订阅目标位姿话题(PoseGoal:含位姿 + 规划模式)
         pose_sub_ = this->create_subscription<demo_msgs::msg::PoseGoal>(
             pose_topic_, 10,
             std::bind(&MoveitPoseGoalNode::poseCallback, this, std::placeholders::_1));
 
+        joint_feedback_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+            "/joint_states_feedback", rclcpp::SensorDataQoS().keep_last(1),
+            [this](sensor_msgs::msg::JointState::ConstSharedPtr sample) {
+                std::lock_guard<std::mutex> lock(feedback_mutex_);
+                joint_feedback_ = sample;
+                feedback_cv_.notify_one();
+            });
         has_new_goal_ = false;
         running_ = true;
 
         // 使用 TRANSIENT_LOCAL durability 确保 late-joiner subscriber 也能收到最后一条指令
         gripper_pub_ = this->create_publisher<std_msgs::msg::Float64>(
             "gripper_cmd", rclcpp::QoS(10).transient_local());
+        movement_status_pub_ = this->create_publisher<std_msgs::msg::Int32>(
+            "/vision_srv/movement_status", 10);
+        zero_joints_service_ = this->create_service<std_srvs::srv::Trigger>(
+            "~/go_zero_joints",
+            std::bind(
+                &MoveitPoseGoalNode::goZeroJointsCallback, this,
+                std::placeholders::_1, std::placeholders::_2));
 
         // 启动规划执行线程(避免阻塞 executor)
         planning_thread_ = std::thread(&MoveitPoseGoalNode::planningLoop, this);
@@ -130,6 +167,7 @@ private:
             this->get_logger(),
             "收到目标位姿 | frame=%s | mode=%s | pos=(%.3f, %.3f, %.3f) | quat=(%.3f, %.3f, %.3f, %.3f) | waypoints=%zu",
             target_goal_.pose.header.frame_id.c_str(),
+            target_goal_.planner_mode == touch_click::kPlannerMode ? "TOUCH(触笔点击)" :
             target_goal_.planner_mode == 2 ? "BATCH(批量直线)" :
             (target_goal_.planner_mode == 1 ? "LIN(直线)" : "OMPL(自由)"),
             target_goal_.pose.pose.position.x, target_goal_.pose.pose.position.y, target_goal_.pose.pose.position.z,
@@ -167,6 +205,125 @@ private:
         }
     }
 
+    using MotionPlan = moveit::planning_interface::MoveGroupInterface::Plan;
+
+    // The trajectory controller tracks a GenericSystem. Its SUCCESS only ends
+    // the command stream for a segment; actual Piper angles arrive separately.
+    bool confirmTouchJoints(const MotionPlan& plan, bool start, const char* stage,
+                            std::chrono::milliseconds timeout)
+    {
+        const auto& trajectory = plan.trajectory_.joint_trajectory;
+        const auto& expected = (start ? trajectory.points.front() : trajectory.points.back()).positions;
+        const auto since = now();
+        double error = std::numeric_limits<double>::infinity();
+        std::unique_lock<std::mutex> lock(feedback_mutex_);
+        const bool arrived = feedback_cv_.wait_for(lock, timeout, [&] {
+            if (!joint_feedback_ || rclcpp::Time(joint_feedback_->header.stamp, since.get_clock_type()) < since)
+                return false;
+            const auto& measured = *joint_feedback_;
+            if (expected.size() != 6 || trajectory.joint_names.size() != expected.size() ||
+                measured.name.size() != measured.position.size())
+                return false;
+            double max_error = 0.0;
+            for (size_t i = 0; i < expected.size(); ++i) {
+                auto it = std::find(measured.name.begin(), measured.name.end(), trajectory.joint_names[i]);
+                if (it == measured.name.end())
+                    return false;
+                double delta = std::abs(measured.position[it - measured.name.begin()] - expected[i]);
+                if (!std::isfinite(delta))
+                    return false;
+                max_error = std::max(max_error, delta);
+            }
+            error = max_error;
+            return error <= 0.005;  // radians, per joint
+        });
+        if (arrived)
+            RCLCPP_INFO(get_logger(), "实机关节已到位：%s，最大误差 %.4f rad", stage, error);
+        else if (std::isfinite(error))
+            RCLCPP_ERROR(get_logger(), "实机未到位：%s，最大误差 %.4f rad", stage, error);
+        else
+            RCLCPP_ERROR(get_logger(), "实机未到位：%s，缺少新鲜的六轴关节反馈", stage);
+        return arrived;
+    }
+
+    // Plan the next segment from the preceding planned stop (zero velocity).
+    // All three paths must exist before we start moving towards the glass.
+    bool planTouchSegment(const geometry_msgs::msg::Pose& pose, const char* stage,
+                          const MotionPlan* previous, MotionPlan& plan)
+    {
+        if (previous) {
+            const auto& path = previous->trajectory_.joint_trajectory;
+            moveit_msgs::msg::RobotState start;
+            start.is_diff = true;
+            start.joint_state.name = path.joint_names;
+            start.joint_state.position = path.points.back().positions;
+            start.joint_state.velocity.assign(path.joint_names.size(), 0.0);
+            move_group_->setStartState(start);
+        } else {
+            move_group_->setStartStateToCurrentState();
+        }
+        const bool ready = move_group_->setPoseTarget(pose) &&
+            move_group_->plan(plan) == moveit::core::MoveItErrorCode::SUCCESS &&
+            !plan.trajectory_.joint_trajectory.points.empty();
+        if (!ready)
+            RCLCPP_ERROR(get_logger(), "触笔%s规划失败，本次点击已取消", stage);
+        return ready;
+    }
+
+    bool executeTouchClick(const demo_msgs::msg::PoseGoal& goal)
+    {
+        if (goal.waypoints.size() != 1) {
+            RCLCPP_ERROR(get_logger(), "触笔点击缺少唯一的屏前法兰位姿");
+            return false;
+        }
+
+        const auto& approach_pose = goal.waypoints.front();
+        MotionPlan approach, contact, retract;
+        move_group_->clearPathConstraints();
+        move_group_->setPlanningPipelineId("ompl");
+        move_group_->setPlannerId("RRTConnect");
+        bool ready = planTouchSegment(approach_pose, "预接近", nullptr, approach);
+        if (ready) {
+            move_group_->setPlanningPipelineId("pilz_industrial_motion_planner");
+            move_group_->setPlannerId("LIN");
+            move_group_->setMaxVelocityScalingFactor(touch_velocity_scaling_);
+            ready = planTouchSegment(goal.pose.pose, "直线接触", &approach, contact) &&
+                    planTouchSegment(approach_pose, "直线撤离", &contact, retract);
+        }
+
+        move_group_->clearPoseTargets();
+        move_group_->setStartStateToCurrentState();
+        move_group_->setPlanningPipelineId("ompl");
+        move_group_->setPlannerId("RRTConnect");
+        move_group_->setMaxVelocityScalingFactor(max_velocity_scaling_factor_);
+        move_group_->setMaxAccelerationScalingFactor(max_acceleration_scaling_factor_);
+        if (!ready)
+            return false;
+
+        auto execute_stage = [this](const MotionPlan& plan, const char* stage) {
+            RCLCPP_INFO(get_logger(), "触笔执行：%s", stage);
+            if (move_group_->execute(plan) == moveit::core::MoveItErrorCode::SUCCESS)
+                return true;
+            RCLCPP_ERROR(get_logger(), "触笔%s执行失败，停止后续运动", stage);
+            return false;
+        };
+        using namespace std::chrono_literals;
+        if (!confirmTouchJoints(approach, true, "动作起点", 500ms) ||
+            !execute_stage(approach, "预接近") ||
+            !confirmTouchJoints(approach, false, "屏前点", 3s))
+            return false;
+
+        if (!execute_stage(contact, "直线接触"))
+            return false;
+        // Retract on the first matching contact sample. If contact tracking
+        // fails, withdraw to the verified approach point and report failure.
+        const bool reached_contact = confirmTouchJoints(contact, false, "接触点", 350ms);
+        if (!execute_stage(retract, "直线撤离") ||
+            !confirmTouchJoints(retract, false, "撤离点", 3s))
+            return false;
+        return reached_contact;
+    }
+
     // 对单个目标位姿进行 plan & execute
     void executeGoal(const demo_msgs::msg::PoseGoal& goal)
     {
@@ -177,6 +334,7 @@ private:
         }
 
         const auto& pose_stamped = goal.pose;
+        const std::vector<double> start_joint_values = move_group_->getCurrentJointValues();
         // 设置位姿参考坐标系(若为空则使用默认 planning frame)
         if (!pose_stamped.header.frame_id.empty())
         {
@@ -193,7 +351,13 @@ private:
         auto start_time = this->now();
         moveit::core::MoveItErrorCode exec_result;
 
-        if (use_batch)
+        const bool touch = goal.planner_mode == touch_click::kPlannerMode;
+        if (touch) {
+            if (start_joint_values.empty() || !executeTouchClick(goal))
+                return;
+            exec_result = moveit::core::MoveItErrorCode::SUCCESS;
+        }
+        else if (use_batch)
         {
             // ===== 关节空间规划 (不保证中间直线路径) =====
             move_group_->setStartStateToCurrentState();
@@ -267,31 +431,11 @@ private:
 
             if (!is_home_pose)
             {
-                // 非 home(轨迹起点):允许末端绕 joint6 轴(末端工具 Z 轴)自由旋转,
-                // 只要末端 Z 轴方向(垂直屏幕)不变即可。
-                // 实现:设置路径约束(OrientationConstraint 锁定末端 Z 轴方向),
-                //       同时放宽 goal_orientation_tolerance 到 π(允许绕 Z 轴任意旋转)。
-                //       这样 OMPL 会在保持末端 Z 轴方向的前提下自由搜索绕 Z 轴的旋转,
-                //       大幅增加可求解姿态,避免 "Unable to sample any valid states" 错误。
-                moveit_msgs::msg::OrientationConstraint oc;
-                oc.link_name = end_effector_link_;
-                oc.header.frame_id = pose_stamped.header.frame_id;
-                oc.orientation = pose_stamped.pose.orientation;  // 目标姿态(末端 Z 轴方向)
-                // 仅约束 X/Y 轴方向(等价于锁定 Z 轴方向),允许绕 Z 轴自由旋转
-                // absolute_x/y_tolerance 放宽到 0.2(~11.5°),允许起始状态与目标有偏差时仍可规划
-                oc.absolute_x_axis_tolerance = 0.2;   // ~11.5° 锁定 X 轴方向
-                oc.absolute_y_axis_tolerance = 0.2;   // ~11.5° 锁定 Y 轴方向
-                oc.absolute_z_axis_tolerance = 2.0 * M_PI;  // 允许绕 Z 轴任意旋转
-                oc.weight = 1.0;
-
-                moveit_msgs::msg::Constraints path_constraints;
-                path_constraints.orientation_constraints.push_back(oc);
-                path_constraints.name = "keep_end_z_axis";
-                move_group_->setPathConstraints(path_constraints);
-
-                // 放宽目标姿态容差:允许绕 Z 轴任意旋转(只要末端 Z 轴方向正确)
-                move_group_->setGoalOrientationTolerance(2.0 * M_PI);
-                RCLCPP_INFO(this->get_logger(), "非 home 目标:启用末端 Z 轴方向约束 + 绕 Z 自由旋转");
+                // 目标屏幕姿态只应约束终点，不能作为整条路径约束；否则当前姿态与
+                // 目标姿态不同时，OMPL 生成的过渡段会被判定为无效。
+                move_group_->clearPathConstraints();
+                move_group_->setGoalOrientationTolerance(0.05);  // about 2.9 degrees
+                RCLCPP_INFO(this->get_logger(), "非 home 目标:OMPL 自由过渡，终点姿态容差 0.05 rad");
             }
             else
             {
@@ -319,7 +463,7 @@ private:
 
             RCLCPP_INFO(this->get_logger(),
                 "自由(OMPL)规划成功%s,耗时 %.3f s,轨迹点数: %zu,开始执行...",
-                is_home_pose ? "(home)" : "(末端 Z 轴方向约束 + 绕 Z 自由旋转)",
+                is_home_pose ? "(home)" : "(自由过渡到目标姿态)",
                 plan_duration, plan.trajectory_.joint_trajectory.points.size());
 
             exec_result = move_group_->execute(plan);
@@ -339,6 +483,65 @@ private:
         if (exec_result == moveit::core::MoveItErrorCode::SUCCESS)
         {
             RCLCPP_INFO(this->get_logger(), "目标位姿执行完成 ✓");
+            bool cycle_complete = true;
+
+            if (auto_return_to_start_ && (touch || !target_is_home))
+            {
+                if (!touch) {
+                    RCLCPP_INFO(
+                        this->get_logger(), "停留 %.1f 秒后自动返回动作开始位姿...", return_delay_s_);
+                    rclcpp::sleep_for(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::duration<double>(return_delay_s_)));
+                }
+
+                move_group_->clearPathConstraints();
+                move_group_->setPlanningPipelineId("ompl");
+                move_group_->setPlannerId("RRTConnect");
+                move_group_->setStartStateToCurrentState();
+                move_group_->setGoalOrientationTolerance(0.05);
+                move_group_->setJointValueTarget(start_joint_values);
+
+                moveit::planning_interface::MoveGroupInterface::Plan return_plan;
+                const auto return_plan_result = move_group_->plan(return_plan);
+                if (return_plan_result == moveit::core::MoveItErrorCode::SUCCESS)
+                {
+                    RCLCPP_INFO(
+                        this->get_logger(), "回原位规划成功，轨迹点数: %zu，开始执行...",
+                        return_plan.trajectory_.joint_trajectory.points.size());
+                    const auto return_exec_result = move_group_->execute(return_plan);
+                    cycle_complete =
+                        return_exec_result == moveit::core::MoveItErrorCode::SUCCESS;
+                    if (cycle_complete && touch)
+                        cycle_complete = confirmTouchJoints(return_plan, false, "返回动作起点",
+                                                           std::chrono::seconds(3));
+                    if (cycle_complete)
+                    {
+                        RCLCPP_INFO(this->get_logger(), "已自动返回动作开始位姿 ✓");
+                    }
+                    else if (return_exec_result != moveit::core::MoveItErrorCode::SUCCESS)
+                    {
+                        RCLCPP_ERROR(
+                            this->get_logger(), "返回动作开始位姿执行失败 (错误码: %d)",
+                            static_cast<int>(return_exec_result.val));
+                    }
+                }
+                else
+                {
+                    cycle_complete = false;
+                    RCLCPP_ERROR(
+                        this->get_logger(), "返回动作开始位姿规划失败 (错误码: %d)",
+                        static_cast<int>(return_plan_result.val));
+                }
+                move_group_->setGoalOrientationTolerance(goal_orientation_tolerance_);
+                move_group_->clearPoseTargets();
+            }
+
+            if (cycle_complete)
+            {
+                std_msgs::msg::Int32 movement_status;
+                movement_status.data = 1;  // vision_test SUBTASK_DONE
+                movement_status_pub_->publish(movement_status);
+            }
 
             // // ========== 新增：非 home 目标，延迟后自动回 home ==========
             // if (!target_is_home)
@@ -398,6 +601,48 @@ private:
         move_group_->clearPoseTargets();
     }
 
+    void goZeroJointsCallback(
+        const std_srvs::srv::Trigger::Request::SharedPtr,
+        std_srvs::srv::Trigger::Response::SharedPtr response)
+    {
+        if (!move_group_)
+        {
+            response->success = false;
+            response->message = "MoveGroupInterface is not initialized.";
+            return;
+        }
+
+        const auto *joint_model_group =
+            move_group_->getRobotModel()->getJointModelGroup(planning_group_);
+        if (!joint_model_group)
+        {
+            response->success = false;
+            response->message = "Planning joint model group is unavailable.";
+            return;
+        }
+        std::vector<double> zero_joints(joint_model_group->getVariableCount(), 0.0);
+        move_group_->clearPathConstraints();
+        move_group_->clearPoseTargets();
+        move_group_->setPlanningPipelineId("ompl");
+        move_group_->setPlannerId("RRTConnect");
+        move_group_->setStartStateToCurrentState();
+        move_group_->setJointValueTarget(zero_joints);
+
+        moveit::planning_interface::MoveGroupInterface::Plan plan;
+        const auto plan_result = move_group_->plan(plan);
+        if (plan_result != moveit::core::MoveItErrorCode::SUCCESS)
+        {
+            response->success = false;
+            response->message = "Failed to plan zero-joint return.";
+            return;
+        }
+
+        const auto execute_result = move_group_->execute(plan);
+        response->success = execute_result == moveit::core::MoveItErrorCode::SUCCESS;
+        response->message = response->success ?
+            "Returned to zero joints." : "Failed to execute zero-joint return.";
+    }
+
     // 参数
     std::string planning_group_;
     std::string end_effector_link_;
@@ -409,12 +654,22 @@ private:
     double max_velocity_scaling_factor_;
     double max_acceleration_scaling_factor_;
     double cartesian_speed_ = 0.1;
+    double touch_velocity_scaling_;
+    bool auto_return_to_start_ = true;
+    double return_delay_s_ = 1.0;
+
+    std::mutex feedback_mutex_;
+    std::condition_variable feedback_cv_;
+    sensor_msgs::msg::JointState::ConstSharedPtr joint_feedback_;
+    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_feedback_sub_;
 
     // ROS 接口
     rclcpp::Subscription<demo_msgs::msg::PoseGoal>::SharedPtr pose_sub_;
     std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;
 
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr gripper_pub_;
+    rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr movement_status_pub_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr zero_joints_service_;
     // 规划线程同步
     std::thread planning_thread_;
     std::mutex mutex_;

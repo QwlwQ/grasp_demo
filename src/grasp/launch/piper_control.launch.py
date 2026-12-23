@@ -1,8 +1,11 @@
 import os
 
+import yaml
+
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, SetEnvironmentVariable, SetLaunchConfiguration
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import EnvironmentVariable, LaunchConfiguration
 from launch_ros.actions import Node
@@ -14,23 +17,31 @@ def generate_launch_description():
     auto_enable_arg = DeclareLaunchArgument(
         'auto_enable', default_value='true', description='Automatically enable Piper')
     gripper_exist_arg = DeclareLaunchArgument(
-        'gripper_exist', default_value='true', description='Whether Piper has a gripper')
+        'gripper_exist', default_value='false', description='Whether Piper has a gripper')
     gripper_val_mutiple_arg = DeclareLaunchArgument(
         'gripper_val_mutiple', default_value='2', description='Piper gripper value multiple')
+    joint_command_rate_arg = DeclareLaunchArgument(
+        'joint_command_rate', default_value='50.0',
+        description='Maximum Piper joint command forwarding rate in Hz')
+    motion_speed_percent_arg = DeclareLaunchArgument(
+        'motion_speed_percent', default_value='20',
+        description='Piper motion speed limit in percent')
     log_level_arg = DeclareLaunchArgument(
         'log_level', default_value='warn', description='Piper driver log level')
 
     command_period_arg = DeclareLaunchArgument(
         'command_period', default_value='0.1', description='Command publish period in seconds')
     move_timeout_arg = DeclareLaunchArgument(
-        'move_timeout', default_value='10.0', description='Timeout for each target pose in seconds')
+        'move_timeout', default_value='10.0',
+        description='Timeout for each target pose in seconds')
     settle_time_arg = DeclareLaunchArgument(
         'settle_time', default_value='0.5', description='Settle time after each target is reached')
     arrival_ignore_time_arg = DeclareLaunchArgument(
-        'arrival_ignore_time', default_value='0.3', description='Ignore stale arrived status for this duration')
+        'arrival_ignore_time', default_value='0.3',
+        description='Ignore stale arrived status for this duration')
     batch_mode_arg = DeclareLaunchArgument(
         'batch_mode', default_value='true',
-        description='Batch mode: merge whole track into one Cartesian trajectory (no per-point pause)')
+        description='Batch mode: merge whole track into one Cartesian trajectory')
     batch_move_timeout_arg = DeclareLaunchArgument(
         'batch_move_timeout', default_value='60.0',
         description='Timeout for batch trajectory execution in seconds')
@@ -58,6 +69,15 @@ def generate_launch_description():
     planning_time_arg = DeclareLaunchArgument(
         'planning_time', default_value='5.0',
         description='MoveIt planning time in seconds')
+    auto_return_to_start_arg = DeclareLaunchArgument(
+        'auto_return_to_start', default_value='true',
+        description='Return to the pose recorded before each visual target')
+    return_delay_s_arg = DeclareLaunchArgument(
+        'return_delay_s', default_value='1.0',
+        description='Dwell before auto-return for non-touch goals. Touch clicks retract immediately.')
+    camera_target_auto_execute_arg = DeclareLaunchArgument(
+        'camera_target_auto_execute', default_value='true',
+        description='Immediately submit valid camera targets to MoveIt')
 
     demo_msgs_lib = os.path.join(get_package_prefix('demo_msgs'), 'lib')
     piper_msgs_lib = os.path.join(get_package_prefix('piper_msgs'), 'lib')
@@ -85,12 +105,17 @@ def generate_launch_description():
             'auto_enable': LaunchConfiguration('auto_enable'),
             'gripper_exist': LaunchConfiguration('gripper_exist'),
             'gripper_val_mutiple': LaunchConfiguration('gripper_val_mutiple'),
+            'joint_command_rate': LaunchConfiguration('joint_command_rate'),
+            'motion_speed_percent': LaunchConfiguration('motion_speed_percent'),
             'log_level': LaunchConfiguration('log_level'),
         }.items(),
     )
 
-    # 启动 piper_no_gripper_moveit 的 move_group + rviz(demo.launch.py)
-    piper_moveit_share = get_package_share_directory('piper_with_gripper_moveit')
+    # 启动无夹爪版本的 MoveIt move_group + RViz。
+    piper_moveit_share = get_package_share_directory('piper_no_gripper_moveit')
+    limits_path = os.path.join(piper_moveit_share, 'config', 'pilz_cartesian_limits.yaml')
+    with open(limits_path, encoding='utf-8') as limits_file:
+        pilz_max_trans_vel = float(yaml.safe_load(limits_file)['cartesian_limits']['max_trans_vel'])
     moveit_demo_launch = os.path.join(
         piper_moveit_share, 'launch', 'demo.launch.py')
     moveit_launch = IncludeLaunchDescription(
@@ -133,16 +158,71 @@ def generate_launch_description():
             'goal_orientation_tolerance': 0.001,
             'plan_attempts': 5,
             'max_velocity_scaling_factor': LaunchConfiguration('max_velocity_scaling_factor'),
-            'max_acceleration_scaling_factor': LaunchConfiguration('max_acceleration_scaling_factor'),
+            'max_acceleration_scaling_factor': LaunchConfiguration(
+                'max_acceleration_scaling_factor'),
             'cartesian_speed': LaunchConfiguration('cartesian_speed'),
+            'pilz_max_trans_vel': pilz_max_trans_vel,
+            'auto_return_to_start': LaunchConfiguration('auto_return_to_start'),
+            'return_delay_s': LaunchConfiguration('return_delay_s'),
         }],
     )
 
+    # 手眼标定仅采集Piper末端反馈和相机数据，不发布任何运动指令。
+    # 示教模式由机械臂实体按钮控制；RIGOL客户端继续使用原有记录/结束/保存话题。
+    hand_eye_calibration_node = Node(
+        package='grasp',
+        executable='hand_eye_calibration_node',
+        name='piper_hand_eye_calibration',
+        output='screen',
+        parameters=[{
+            'robot_pose_topic': '/end_pose',
+            'robot_pose_stamped_topic': '/end_pose_stamped',
+            'camera_info_topic': '/vision_srv/camera/rgbd_intrinsics',
+            'image_topic': '/vision_srv/camera/rgbd_cam_raw',
+            'board_columns': 11,
+            'board_rows': 8,
+            'square_size': 0.030,
+            'minimum_samples': 5,
+            'auto_save_on_finish': True,
+        }],
+    )
+
+    camera_target_config = os.path.join(
+        get_package_share_directory('grasp'),
+        'config',
+        'camera_target_transform.yaml')
+    camera_target_transform_node = Node(
+        package='grasp',
+        executable='camera_target_transform_node',
+        name='camera_target_transform_node',
+        output='screen',
+        parameters=[
+            camera_target_config,
+            {
+                'auto_execute': LaunchConfiguration('camera_target_auto_execute'),
+            },
+        ],
+    )
+
+    show_hand_eye = IfCondition(LaunchConfiguration('show_hand_eye'))
+    # This read-only view shares the control node's installed configuration.
+    hand_eye_view = Node(
+        package='grasp', executable='hand_eye_view', output='screen',
+        parameters=[{'control_config': camera_target_config}], condition=show_hand_eye)
+    hand_eye_rviz = SetLaunchConfiguration(
+        'rviz_config', os.path.join(get_package_share_directory('grasp'), 'config', 'hand_eye.rviz'),
+        condition=show_hand_eye)
+
     return LaunchDescription([
+        DeclareLaunchArgument('show_hand_eye', default_value='true',
+                              description='Show calibrated camera and touch TCP in MoveIt RViz'),
+        hand_eye_rviz,
         can_port_arg,
         auto_enable_arg,
         gripper_exist_arg,
         gripper_val_mutiple_arg,
+        joint_command_rate_arg,
+        motion_speed_percent_arg,
         log_level_arg,
         command_period_arg,
         move_timeout_arg,
@@ -158,9 +238,15 @@ def generate_launch_description():
         max_velocity_scaling_factor_arg,
         max_acceleration_scaling_factor_arg,
         planning_time_arg,
+        auto_return_to_start_arg,
+        return_delay_s_arg,
+        camera_target_auto_execute_arg,
         ld_library_path,
         piper_launch,
         moveit_launch,
         # piper_control_node,
         moveit_pose_goal_node,
+        hand_eye_calibration_node,
+        camera_target_transform_node,
+        hand_eye_view,
     ])

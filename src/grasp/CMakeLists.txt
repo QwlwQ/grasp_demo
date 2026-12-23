@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.8)
 project(grasp)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -14,8 +17,16 @@ find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_common REQUIRED)
 find_package(moveit_core REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(cv_bridge REQUIRED)
+find_package(OpenCV REQUIRED)
+find_package(yaml-cpp REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(vision_test_msgs REQUIRED)
 
 add_executable(moveit_pose_goal_node src/moveit_pose_goal_node.cpp)
 set_target_properties(moveit_pose_goal_node PROPERTIES
@@ -25,10 +36,42 @@ set_target_properties(moveit_pose_goal_node PROPERTIES
 
 ament_target_dependencies(moveit_pose_goal_node
   rclcpp
+  sensor_msgs
   geometry_msgs
+  std_msgs
+  std_srvs
   demo_msgs
   moveit_ros_planning_interface
   moveit_core
+)
+
+add_executable(hand_eye_calibration_node src/hand_eye_calibration_node.cpp)
+ament_target_dependencies(hand_eye_calibration_node
+  rclcpp
+  geometry_msgs
+  sensor_msgs
+  std_msgs
+  cv_bridge
+)
+target_include_directories(hand_eye_calibration_node PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(hand_eye_calibration_node ${OpenCV_LIBRARIES} yaml-cpp)
+target_compile_definitions(hand_eye_calibration_node PRIVATE
+  GRASP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+add_executable(camera_target_transform_node src/camera_target_transform_node.cpp)
+ament_target_dependencies(camera_target_transform_node
+  rclcpp
+  geometry_msgs
+  std_msgs
+  std_srvs
+  demo_msgs
+  vision_test_msgs
+)
+target_include_directories(camera_target_transform_node PRIVATE ${EIGEN3_INCLUDE_DIRS})
+target_link_libraries(camera_target_transform_node yaml-cpp Eigen3::Eigen)
+target_compile_definitions(camera_target_transform_node PRIVATE
+  GRASP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
 
@@ -51,11 +94,17 @@ ament_target_dependencies(moveit_pose_goal_node
 install(TARGETS
   ${DEMO_LIBS}
   moveit_pose_goal_node
+  hand_eye_calibration_node
+  camera_target_transform_node
   # piper_control_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(DIRECTORY launch
+install(PROGRAMS scripts/hand_eye_view.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME hand_eye_view)
+
+install(DIRECTORY launch config meshes
   DESTINATION share/${PROJECT_NAME}
   OPTIONAL)
 
